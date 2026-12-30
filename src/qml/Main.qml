@@ -1,14 +1,11 @@
 import QtQuick
 import QtQuick.Window
-import Qt3D.Extras
-import QtQuick.Scene3D
 import QtQuick.Controls
-import QtQuick3D.Helpers 
+import QtQuick3D.Helpers
 import QtQuick.Layouts
 import QtQuick.Dialogs
 import QtQuick3D
 import QtQuick3D.Physics
-import Qt3D.Render
 import M2
 
 import "settings/"
@@ -21,7 +18,8 @@ Window {
     width: windowWidth
     height: windowHeight
     visible: true
-    flags: Qt.ExpandedClientAreaHint | Qt.NoTitleBarBackgroundHint
+    // Hints alone become a Windows tool window, hidden from the taskbar and Alt+Tab.
+    flags: Qt.Window | Qt.ExpandedClientAreaHint | Qt.NoTitleBarBackgroundHint
     property int windowWidth: observer.windowWidth
     property int windowHeight: observer.windowHeight
     property var bBotPixelBalls: new Array(16).fill(Qt.vector2d(-1, -1))
@@ -30,12 +28,35 @@ Window {
     property var cursorPosition: Qt.point(0, 0)
     property real fixedFrameTime: 1000.0 / 60.0
     property real runTime: fixedFrameTime
-    property real showRunTime: fixedFrameTime
     property var selectedCamera: "Overview Camera"
     property real lastTime: 0
+    // Count successful UDP sends against wall-clock time, independently of render FPS.
+    property int visionFramesInRateWindow: 0
+    property real visionSendHz: 0
+    property double visionRateSampleTime: Date.now()
     property int key: 0
     property var ballPosition: Qt.vector4d(0, 0, 0, 0)
     property var isFoundBall: true
+
+    Timer {
+        interval: 500
+        running: true
+        repeat: true
+        onTriggered: {
+            const now = Date.now();
+            const elapsedMs = now - window.visionRateSampleTime;
+            if (elapsedMs > 0) {
+                window.visionSendHz = window.visionFramesInRateWindow * 1000.0 / elapsedMs;
+            }
+            window.visionFramesInRateWindow = 0;
+            window.visionRateSampleTime = now;
+        }
+    }
+    FrameAnimation {
+        id: renderedFrameRate
+        running: true
+        property real fps: smoothFrameTime > 0 ? 1.0 / smoothFrameTime : 0
+    }
 
     Item {
         width: parent.width
@@ -46,7 +67,10 @@ Window {
             id: physicsWorld
             scene: viewport.scene
             maximumTimestep: fixedFrameTime
-            minimumTimestep: fixedFrameTime
+            // Leave scheduling margin below the 60 Hz target so small frame-time
+            // jitter does not skip a physics update. The actual step is propagated
+            // through the game and vision pipeline in onFrameDone.
+            minimumTimestep: 14.0
             enableCCD: observer.ccdMode
             gravity: Qt.vector3d(0, -observer.gravity*1000.0, 0)
             typicalLength: 100
@@ -54,8 +78,8 @@ Window {
             numThreads: observer.numThreads
             forceDebugDraw: observer.forceDebugDrawMode
             onFrameDone: (timestep) => {
-                game_objects.updateGameObjects(fixedFrameTime);
-                game_objects.syncGameObjects(fixedFrameTime);
+                game_objects.updateGameObjects(timestep);
+                game_objects.syncGameObjects(timestep);
             }
         }
         Timer {
@@ -212,7 +236,18 @@ Window {
                     font.pixelSize: 15
                     color: "white"
                     horizontalAlignment: Text.AlignLeft
-                    text: "FPS: " +  Math.round(1000.0 / showRunTime)
+                    text: "FPS: " + Math.round(renderedFrameRate.fps)
+                    opacity: 0.7
+                }
+                Text {
+                    id: visionRateText
+                    width: 150
+                    x: 5
+                    y: windowHeight - 43
+                    font.pixelSize: 15
+                    color: "white"
+                    horizontalAlignment: Text.AlignLeft
+                    text: "Vision TX: " + visionSendHz.toFixed(1) + " Hz"
                     opacity: 0.7
                 }
 
@@ -368,33 +403,45 @@ Window {
                         if (event.button === Qt.LeftButton && key === Qt.Key_R) {
                             game_objects.resetPosition("bot", viewport.pick(event.x, event.y));
                         } else if (event.button === Qt.LeftButton) {
-                            selectBot = hasRobotHit(viewport.pickAll(event.x, event.y));
+                            selectBot = game_objects.beginGrabBot(viewport.pickAll(event.x, event.y));
                             selectView = false;
+                            if (selectBot) mouseArea.cursorShape = Qt.ClosedHandCursor;
                         } else if (event.button === Qt.RightButton) {
                             game_objects.resetPosition("ball", viewport.pick(event.x, event.y));
                         }
                     }
                     onReleased: (event) => {
+                        if (selectBot) {
+                            game_objects.endGrabBot();
+                        }
                         selectBot = false;
                         selectView = false;
                         isDraggingWindow = false;
+                        mouseArea.cursorShape = Qt.ArrowCursor;
                     }
                     onCanceled: {
+                        if (selectBot) {
+                            game_objects.endGrabBot();
+                        }
                         selectBot = false;
                         selectView = false;
                         isDraggingWindow = false;
+                        mouseArea.cursorShape = Qt.ArrowCursor;
+                    }
+                    onExited: {
+                        if (!selectBot) mouseArea.cursorShape = Qt.ArrowCursor;
                     }
                     onPositionChanged: (event) => {
                         let clickDx = event.x - clickPos.x;
                         let clickDy = event.y - clickPos.y;
-                        
+
                         if (isDraggingWindow) {
                             window.x += clickDx
                             window.y += clickDy
                         }
                         let dx = event.x - lastPos.x;
                         let dy = event.y - lastPos.y;
-                        
+
                         let results = viewport.pickAll(event.x, event.y);
 
                         for (let i = 0; i < results.length; i++) {
@@ -403,11 +450,14 @@ Window {
                             }
                         }
                         if (selectBot && (mouseArea.pressedButtons & Qt.LeftButton)) {
-                            game_objects.resetBotPosition(results);
+                            game_objects.updateGrabBot(results);
                             lastPos = Qt.point(event.x, event.y);
                             return;
                         } else {
                             selectView = true;
+                            if (!(mouseArea.pressedButtons & Qt.LeftButton)) {
+                                mouseArea.cursorShape = hasRobotHit(results) ? Qt.OpenHandCursor : Qt.ArrowCursor;
+                            }
                         }
 
                         if (Math.abs(dx) < 2 && Math.abs(dy) < 2) return;
@@ -495,7 +545,9 @@ onWheel: (wheel) => {
                 emptyObjects1.syncEmptyObjects(runTime);
                 emptyObjects2.syncEmptyObjects(runTime);
             }
-            showRunTime = runTime;
+        }
+        function onVisionPacketSent() {
+            window.visionFramesInRateWindow += 1;
         }
     }
     onSelectedCameraChanged: {
